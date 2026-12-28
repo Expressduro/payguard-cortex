@@ -1,0 +1,23 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Secrets & local environment files (NEVER push .env)
+.env
+.env.*
+!.env.example
+
+# Generated databases, trained binary models & logs
+data/*.db
+data/models/
+*.pkl
+*.log
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

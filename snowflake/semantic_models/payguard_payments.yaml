@@ -1,0 +1,118 @@
+name: payguard_b2b_payments_semantic_model
+description: >
+  Governed Snowflake Cortex Analyst Semantic Model for Bottomline PayGuard AI.
+  Combines B2B corporate payment telemetry, ML churn/expansion predictions,
+  time-series anomaly alerts, and contract renewal windows.
+
+tables:
+  - name: GOLD_ACCOUNT_FEATURES
+    description: Curated account-level B2B payment features and renewal deadlines (Dynamic Table).
+    base_table:
+      database: PAYGUARD_DB
+      schema: ANALYTICS
+      table: GOLD_ACCOUNT_FEATURES
+    primary_key:
+      columns: [account_id]
+    dimensions:
+      - name: account_id
+        expr: account_id
+        data_type: TEXT
+        description: Unique enterprise corporate account identifier (e.g., ACC-1001).
+      - name: account_name
+        expr: account_name
+        data_type: TEXT
+        description: Legal name of the enterprise B2B customer.
+      - name: industry
+        expr: industry
+        data_type: TEXT
+      - name: tier
+        expr: tier
+        data_type: TEXT
+        sample_values: [Strategic, Enterprise, Mid-Market]
+      - name: region
+        expr: region
+        data_type: TEXT
+      - name: primary_rail
+        expr: primary_rail
+        data_type: TEXT
+        sample_values: [ACH, WIRE, VIRTUAL_CARD, FX_CROSS_BORDER]
+      - name: csm_owner
+        expr: csm_owner
+        data_type: TEXT
+    time_dimensions:
+      - name: renewal_date
+        expr: renewal_date
+        data_type: DATE
+    measures:
+      - name: total_arr_usd
+        expr: SUM(arr_usd)
+        data_type: NUMBER
+        description: Total Annual Recurring Revenue in USD.
+      - name: vol_last_30d_usd
+        expr: SUM(vol_last_30d_usd)
+        data_type: NUMBER
+        description: Gross B2B payment volume processed in the last 30 days.
+      - name: avg_vol_velocity_pct
+        expr: AVG(vol_velocity_pct)
+        data_type: NUMBER
+        description: Percentage change in 30-day payment volume vs prior 30 days.
+      - name: avg_failure_rate_30d
+        expr: AVG(failure_rate_last_30d)
+        data_type: NUMBER
+      - name: total_open_p1_tickets
+        expr: SUM(open_p1_tickets)
+        data_type: NUMBER
+
+  - name: ML_CHURN_PREDICTIONS
+    description: Versioned Snowpark ML churn probability, ARR at risk, and expansion propensity scores.
+    base_table:
+      database: PAYGUARD_DB
+      schema: ML
+      table: ML_CHURN_PREDICTIONS
+    primary_key:
+      columns: [account_id]
+    dimensions:
+      - name: churn_risk_tier
+        expr: churn_risk_tier
+        data_type: TEXT
+        sample_values: [CRITICAL, HIGH, MEDIUM, LOW]
+    measures:
+      - name: total_arr_at_risk_usd
+        expr: SUM(arr_at_risk_usd)
+        data_type: NUMBER
+        description: Expected ARR at risk (ARR * churn_probability).
+      - name: avg_churn_probability
+        expr: AVG(churn_probability)
+        data_type: NUMBER
+
+relationships:
+  - name: account_to_churn
+    left_table: GOLD_ACCOUNT_FEATURES
+    right_table: ML_CHURN_PREDICTIONS
+    relationship_columns:
+      - left_column: account_id
+        right_column: account_id
+    join_type: left_outer
+    relationship_type: one_to_one
+
+verified_queries:
+  - name: top_arr_at_risk_accounts
+    question: Which top 5 enterprise accounts have the highest ARR at risk?
+    sql: >
+      SELECT f.account_id, f.account_name, f.tier, f.primary_rail, f.arr_usd,
+             p.churn_probability, p.churn_risk_tier, p.arr_at_risk_usd,
+             f.days_to_renewal, f.days_to_notice_deadline, f.vol_velocity_pct, f.failure_rate_last_30d
+      FROM GOLD_ACCOUNT_FEATURES f
+      JOIN ML_CHURN_PREDICTIONS p ON f.account_id = p.account_id
+      ORDER BY p.arr_at_risk_usd DESC
+      LIMIT 5
+  - name: rail_failure_summary
+    question: What is the average failure rate and ARR at risk by payment rail?
+    sql: >
+      SELECT f.primary_rail, COUNT(*) AS account_count,
+             ROUND(AVG(f.failure_rate_last_30d) * 100, 2) AS avg_failure_pct,
+             ROUND(SUM(p.arr_at_risk_usd), 2) AS total_arr_at_risk_usd
+      FROM GOLD_ACCOUNT_FEATURES f
+      JOIN ML_CHURN_PREDICTIONS p ON f.account_id = p.account_id
+      GROUP BY f.primary_rail
+      ORDER BY total_arr_at_risk_usd DESC

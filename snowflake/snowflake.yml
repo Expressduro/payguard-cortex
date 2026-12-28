@@ -1,0 +1,14 @@
+definition_version: 2
+entities:
+  payguard_streamlit:
+    type: streamlit
+    identifier:
+      name: PAYGUARD_EXECUTIVE_APP
+      schema: CORTEX
+      database: PAYGUARD_DB
+    query_warehouse: PAYGUARD_WH
+    main_file: streamlit_app/streamlit_app.py
+    stage: PAYGUARD_STAGE
+    artifacts:
+      - streamlit_app/streamlit_app.py
+      - semantic_models/payguard_payments.yaml
