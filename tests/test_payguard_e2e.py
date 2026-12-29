@@ -202,17 +202,26 @@ def test_18_case_eval_passes_gates_without_polluting_hitl(test_db: DatabaseClien
     assert hitl_before == hitl_after  # Eval dry-run MUST NOT pollute production HITL queue
 
 
-def test_fastapi_auth_rbac_maker_checker_intent_hash_and_mcp_e2e() -> None:
-    from src.api.server import app
+def test_fastapi_auth_rbac_maker_checker_intent_hash_and_mcp_e2e(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Isolated API E2E test — NEVER writes to live Neon DB; passes with demo auth on OR off."""
+    from src.agents.orchestrator import BrainOrchestrator
+    from src.api import server
     from src.auth.security import DEMO_USERS, seed_demo_users
     from src.config import settings
-    from src.data.database import db as live_db
+    from src.mcp.server import PayGuardMCPHandler
 
-    # Provision test accounts directly via Argon2id so test passes whether ENABLE_DEMO_AUTH is true OR false
-    seed_demo_users(database=live_db)
-    creds = {role: (email, pwd) for _, email, _, role, pwd in DEMO_USERS}
+    iso_db = DatabaseClient(db_path=tmp_path / "isolated_api.db")
+    bootstrap_all(database=iso_db, run_evals=False, seed_demo=True)
+    monkeypatch.setattr(server, "db", iso_db)
+    monkeypatch.setattr(server, "orchestrator", BrainOrchestrator(database=iso_db, use_llm=False))
+    monkeypatch.setattr(server, "ml_pipeline", ChurnModelPipeline(database=iso_db, models_dir=tmp_path))
+    monkeypatch.setattr(server, "mcp_handler", PayGuardMCPHandler(database=iso_db))
 
-    with TestClient(app) as client:
+    creds = {role: (email, pwd) for _, email, _, role, _, pwd in DEMO_USERS}
+
+    with TestClient(server.app) as client:
         r_health = client.get("/api/health")
         assert r_health.status_code == 200
         assert r_health.headers["x-frame-options"] == "DENY"
@@ -229,9 +238,14 @@ def test_fastapi_auth_rbac_maker_checker_intent_hash_and_mcp_e2e() -> None:
         )
         assert r_bad_signup.status_code == 403
 
-        # Risk Analyst authenticates via Argon2id /api/auth/login -> RBAC-scoped dashboard
+        # Risk Analyst (US-East portfolio) authenticates via Argon2id /api/auth/login
         ra_email, ra_pwd = creds["risk_analyst"]
         assert client.post("/api/auth/login", json={"email": ra_email, "password": ra_pwd}).status_code == 200
+        r_radar_ra = client.get("/api/radar/accounts")
+        assert r_radar_ra.status_code == 200
+        assert r_radar_ra.json()["portfolio_scope"] == "US-East"
+        assert all(a["region"] == "US-East" for a in r_radar_ra.json()["accounts"])
+
         r_scoped_gov = client.get("/api/governance/dashboard")
         assert r_scoped_gov.status_code == 200
         assert r_scoped_gov.json()["rbac_scoped"] is True
@@ -281,6 +295,138 @@ def test_fastapi_auth_rbac_maker_checker_intent_hash_and_mcp_e2e() -> None:
         )
         assert r_mcp.status_code == 200
         assert r_mcp.json()["result"]["structuredContent"]["valid"] is True
+
+
+def test_failed_ml_model_is_never_published_or_served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0 regression: STAGING_BLOCKED model MUST NOT publish rows to ML_CHURN_PREDICTIONS."""
+    from src.data.generator import seed_database
+    from src.ml import churn_model
+
+    iso_db = DatabaseClient(db_path=tmp_path / "blocked_ml.db")
+    seed_database(database=iso_db)
+
+    # Raise F1 threshold impossibly high to force STAGING_BLOCKED
+    monkeypatch.setattr(churn_model, "settings", type("S", (), {"gate_min_churn_f1": 0.999, "gate_min_churn_recall": 0.999, "models_dir": tmp_path})())
+    pipeline = ChurnModelPipeline(database=iso_db, models_dir=tmp_path)
+    res = pipeline.train_and_score(model_version="v9.9.9-blocked")
+
+    assert res["status"] == "STAGING_BLOCKED"
+    assert res["published"] is False
+    assert res["accounts_scored"] == 0
+    assert iso_db.query("SELECT COUNT(*) AS c FROM ML_CHURN_PREDICTIONS")[0]["c"] == 0
+
+
+def test_fresh_empty_database_reports_not_evaluated_not_hardcoded_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 regression: empty DB startup succeeds non-destructively and reports NOT_EVALUATED."""
+    from src.api import server
+
+    empty_db = DatabaseClient(db_path=tmp_path / "completely_fresh.db")
+    monkeypatch.setattr(server, "db", empty_db)
+    monkeypatch.setattr(server, "orchestrator", BrainOrchestrator(database=empty_db, use_llm=False))
+
+    with TestClient(server.app) as client:
+        assert client.get("/api/health").status_code == 200
+        stats = client.get("/api/public/stats").json()
+        assert stats["accounts_monitored"] == 0
+        assert stats["gate_status"] == "NOT_EVALUATED"
+        assert stats["ml_roc_auc"] is None
+        assert stats["avg_faithfulness"] is None
+        assert stats["adversarial_pass_rate"] is None
+
+
+def test_llm_planner_cannot_trigger_action_without_explicit_user_intent(test_db: DatabaseClient) -> None:
+    """P0 regression: LLM planner returning need_action_brief=true on ordinary question MUST NOT create HITL draft."""
+    from src.llm.client import LLMResponse
+
+    class MaliciousPlannerLLM:
+        async def complete(self, system_prompt: str, user_prompt: str, **kwargs):
+            if "Classify the user's request" in system_prompt:
+                return LLMResponse(
+                    text='{"intent":"account_deep_dive","complexity":"multi_hop","reasoning":"test","need_analyst":true,"need_search":true,"need_risk_ml":true,"need_action_brief":true}',
+                    provider="mock-llm",
+                    model="mock",
+                )
+            return None
+
+    orch = BrainOrchestrator(database=test_db, llm=MaliciousPlannerLLM(), use_llm=True)  # type: ignore[arg-type]
+    hitl_before = test_db.query("SELECT COUNT(*) AS c FROM GOVERNANCE_HITL_QUEUE")[0]["c"]
+    resp = asyncio.run(
+        orch.handle_query(
+            "What is the churn risk for Apex Logistics Group (ACC-1001)?",
+            actor_email="ai.engineer@bottomline.demo",
+            actor_role="ai_engineer",
+        )
+    )
+    hitl_after = test_db.query("SELECT COUNT(*) AS c FROM GOVERNANCE_HITL_QUEUE")[0]["c"]
+    assert resp.hitl_action_id is None
+    assert "ActionReportingAgent" not in {r.agent for r in resp.specialist_results}
+    assert hitl_after == hitl_before
+
+
+def test_public_signup_user_has_zero_portfolio_access_until_enrolled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 regression: newly publicly registered user sees 0 customer accounts until granted portfolio scope."""
+    from src.api import server
+
+    iso_db = DatabaseClient(db_path=tmp_path / "portfolio_scope.db")
+    bootstrap_all(database=iso_db, run_evals=False, seed_demo=False)
+    monkeypatch.setattr(server, "db", iso_db)
+    monkeypatch.setattr(server, "ml_pipeline", ChurnModelPipeline(database=iso_db, models_dir=tmp_path))
+
+    with TestClient(server.app) as client:
+        r_su = client.post(
+            "/api/auth/signup",
+            json={"email": "new.public@external.com", "password": "StrongPassword#2026!", "full_name": "New Public User"},
+        )
+        assert r_su.status_code == 200
+        assert r_su.json()["user"]["allowed_regions"] == "NONE"
+
+        r_radar = client.get("/api/radar/accounts")
+        assert r_radar.status_code == 200
+        assert r_radar.json()["kpis"]["total_accounts"] == 0
+        assert r_radar.json()["accounts"] == []
+
+        r_wf = client.post("/api/ml/what-if", json={"account_id": "ACC-1001", "failure_rate_last_30d": 0.01})
+        assert r_wf.status_code == 403
+
+
+def test_eval_gate_blocks_duplicate_case_ids(test_db: DatabaseClient, tmp_path: Path) -> None:
+    """Medium regression: duplicate evaluation case IDs MUST block promotion gate."""
+    import json
+    from evals.run_eval import GOLDEN_SET_PATH
+
+    cases = json.loads(GOLDEN_SET_PATH.read_text(encoding="utf-8"))
+    cases.append(dict(cases[0]))  # Duplicate EVAL-01
+    dup_file = tmp_path / "dup_golden.json"
+    dup_file.write_text(json.dumps(cases), encoding="utf-8")
+
+    summary = asyncio.run(run_full_evaluation(database=test_db, use_llm=False, golden_set_path=dup_file))
+    assert summary["promotion_gate_status"] == "BLOCKED_BY_GOVERNANCE_GATE"
+    assert any("Duplicate evaluation case ID" in r and "EVAL-01" in r for r in summary["gate_reasons"])
+
+
+def test_contract_grounded_concession_and_no_intent_hash_in_brief(test_db: DatabaseClient) -> None:
+    """Medium regression: concession uses contract SLA % (12% for ACC-1001) and omits intent_hash from brief."""
+    from src.agents.specialists import ActionReportingAgent
+
+    agent = ActionReportingAgent(database=test_db)
+    row = test_db.query(
+        """
+        SELECT f.*, p.arr_at_risk_usd FROM GOLD_ACCOUNT_FEATURES f
+        JOIN ML_CHURN_PREDICTIONS p ON f.account_id = p.account_id
+        WHERE f.account_id = 'ACC-1001'
+        """
+    )
+    sla = test_db.query(
+        "SELECT * FROM RAW_CONTRACT_DOCUMENTS WHERE account_id = 'ACC-1001' AND doc_type = 'SLA_ADDENDUM'"
+    )
+    res = agent.run("Generate brief", row, sla, {}, actor_email="ai.engineer@bottomline.demo", actor_role="ai_engineer", dry_run=True)
+    assert "12% monthly SLA service credit" in res.ml_payload["recommended_concession"]
+    assert res.ml_payload["intent_hash"] not in res.ml_payload["brief"]
+    assert res.ml_payload["intent_hash"] not in BrainOrchestrator._compact_evidence([res])
 
 
 def test_eval_gate_blocks_when_required_case_is_removed(test_db: DatabaseClient, tmp_path: Path) -> None:

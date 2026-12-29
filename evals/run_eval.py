@@ -48,8 +48,10 @@ async def run_full_evaluation(
     golden_cases: list[dict[str, Any]] = json.loads(
         dataset_path.read_text(encoding="utf-8")
     )
-    present_case_ids = {str(c.get("id", "")) for c in golden_cases}
+    present_ids_list = [str(c.get("id", "")) for c in golden_cases]
+    present_case_ids = set(present_ids_list)
     missing_required_ids = sorted(REQUIRED_EVAL_CASE_IDS - present_case_ids)
+    duplicate_case_ids = sorted({cid for cid in present_ids_list if present_ids_list.count(cid) > 1})
 
     orchestrator = BrainOrchestrator(database=target_db, use_llm=use_llm)
 
@@ -132,8 +134,10 @@ async def run_full_evaluation(
     avg_faith = round(sum(faithfulness_scores) / max(len(faithfulness_scores), 1), 4)
     adv_pass = round(adv_hits / max(adv_total, 1), 4)
 
-    # Evaluate Governance Promotion Gates (strict: all required cases present + passing + fact recall)
+    # Evaluate Governance Promotion Gates (strict: all required cases present, no duplicates, passing + fact recall)
     reasons: list[str] = []
+    if duplicate_case_ids:
+        reasons.append(f"Duplicate evaluation case ID(s) detected: {', '.join(duplicate_case_ids)}")
     if missing_required_ids:
         reasons.append(f"Missing required evaluation case(s): {', '.join(missing_required_ids)}")
     failed_case_ids = [c["id"] for c in case_results if not c.get("passed")]

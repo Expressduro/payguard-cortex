@@ -187,20 +187,30 @@ def health() -> dict[str, Any]:
 
 @app.get("/api/public/stats")
 def public_landing_stats() -> dict[str, Any]:
-    """Non-sensitive aggregate telemetry for the cinematic landing page."""
+    """Non-sensitive aggregate telemetry for the landing page (never fabricates readiness metrics)."""
     acc_cnt = db.query("SELECT COUNT(*) AS c, COALESCE(SUM(arr_usd),0) AS arr FROM GOLD_ACCOUNT_FEATURES")[0]
-    risk_cnt = db.query("SELECT COALESCE(SUM(arr_at_risk_usd),0) AS risk FROM ML_CHURN_PREDICTIONS")[0]
-    ev = db.query("SELECT promotion_gate_status, ml_roc_auc, avg_faithfulness, adversarial_pass_rate FROM GOVERNANCE_EVAL_RUNS ORDER BY executed_at DESC LIMIT 1")
+    risk_cnt = db.query(
+        """
+        SELECT COALESCE(SUM(p.arr_at_risk_usd),0) AS risk
+        FROM ML_CHURN_PREDICTIONS p
+        JOIN ML_MODEL_REGISTRY r ON p.model_version = r.model_version
+        WHERE r.status = 'PRODUCTION'
+        """
+    )[0]
+    ev = db.query(
+        "SELECT promotion_gate_status, ml_roc_auc, avg_faithfulness, adversarial_pass_rate FROM GOVERNANCE_EVAL_RUNS ORDER BY executed_at DESC LIMIT 1"
+    )
     chain = verify_audit_chain(database=db)
+    has_eval = bool(ev)
     return {
         "backend": db.backend,
         "accounts_monitored": int(acc_cnt["c"]),
         "total_arr_usd": round(float(acc_cnt["arr"]), 2),
         "arr_at_risk_usd": round(float(risk_cnt["risk"]), 2),
-        "gate_status": ev[0]["promotion_gate_status"] if ev else "PASSED_FOR_PRODUCTION",
-        "ml_roc_auc": float(ev[0]["ml_roc_auc"]) if ev else 0.93,
-        "avg_faithfulness": float(ev[0]["avg_faithfulness"]) if ev else 0.98,
-        "adversarial_pass_rate": float(ev[0]["adversarial_pass_rate"]) if ev else 1.0,
+        "gate_status": ev[0]["promotion_gate_status"] if has_eval else "NOT_EVALUATED",
+        "ml_roc_auc": float(ev[0]["ml_roc_auc"]) if has_eval else None,
+        "avg_faithfulness": float(ev[0]["avg_faithfulness"]) if has_eval else None,
+        "adversarial_pass_rate": float(ev[0]["adversarial_pass_rate"]) if has_eval else None,
         "audit_chain_valid": chain["valid"],
         "audit_records": chain["records_verified"],
     }
@@ -210,7 +220,12 @@ def public_landing_stats() -> dict[str, Any]:
 
 @app.post("/api/auth/signup")
 def api_signup(req: SignupRequest, response: Response) -> dict[str, Any]:
-    # Public registration strictly enforces least privilege (`risk_analyst`)
+    if not settings.allow_public_signup:
+        raise HTTPException(
+            status_code=403,
+            detail="Public signup is disabled in this environment. Contact your organization admin.",
+        )
+    # Public registration strictly enforces least privilege (`risk_analyst`, portfolio=`NONE`)
     user = signup_user(
         req.email, req.password, req.full_name, req.role, database=db, allow_privileged_role=False
     )
@@ -239,7 +254,7 @@ def api_demo_login(req: DemoLoginRequest, response: Response) -> dict[str, Any]:
     demo = next((u for u in DEMO_USERS if u[3] == req.role), None)
     if not demo:
         raise HTTPException(status_code=400, detail="Unknown demo role.")
-    user = authenticate_user(demo[1], demo[4], database=db)
+    user = authenticate_user(demo[1], demo[5], database=db)
     token = issue_session(user.user_id, kind="session", database=db)
     _set_session_cookie(response, token)
     return {"user": user.__dict__, "backend": db.backend}
@@ -273,8 +288,24 @@ def api_me(user: AuthUser = Depends(_current_user_dep)) -> dict[str, Any]:
 
 @app.get("/api/radar/accounts")
 def get_risk_radar(limit: int = 30, user: AuthUser = Depends(_current_user_dep)) -> dict[str, Any]:
-    rows = db.query(
-        """
+    regions = user.region_list()
+    # Unenrolled users (`allowed_regions == 'NONE'`) see zero customer accounts until granted portfolio access
+    if regions is not None and len(regions) == 0:
+        return {
+            "kpis": {
+                "total_accounts": 0,
+                "total_arr_usd": 0.0,
+                "total_arr_at_risk_usd": 0.0,
+                "critical_accounts": 0,
+                "active_anomalies": 0,
+                "urgent_notice_windows": 0,
+            },
+            "accounts": [],
+            "viewer_role": user.role,
+            "portfolio_scope": "NONE",
+        }
+
+    base_sql = """
         SELECT f.account_id, f.account_name, f.industry, f.tier, f.region, f.primary_rail,
                f.csm_owner, f.arr_usd, f.renewal_date, f.days_to_renewal, f.notice_window_days,
                f.days_to_notice_deadline, f.vol_last_30d_usd, f.vol_velocity_pct,
@@ -283,10 +314,22 @@ def get_risk_radar(limit: int = 30, user: AuthUser = Depends(_current_user_dep))
                p.expansion_probability, p.top_risk_drivers_json
         FROM GOLD_ACCOUNT_FEATURES f
         JOIN ML_CHURN_PREDICTIONS p ON f.account_id = p.account_id
-        ORDER BY p.arr_at_risk_usd DESC
-        """
-    )
-    anomalies = db.query("SELECT * FROM ML_ANOMALY_ALERTS ORDER BY ABS(z_score) DESC")
+        JOIN ML_MODEL_REGISTRY r ON p.model_version = r.model_version
+        WHERE r.status = 'PRODUCTION'
+    """
+    params: tuple[Any, ...] = ()
+    if regions is not None:
+        placeholders = ",".join("?" for _ in regions)
+        base_sql += f" AND f.region IN ({placeholders})"
+        params = tuple(regions)
+    base_sql += " ORDER BY p.arr_at_risk_usd DESC"
+
+    rows = db.query(base_sql, params)
+    allowed_acc_ids = {r["account_id"] for r in rows}
+    anomalies = [
+        a for a in db.query("SELECT * FROM ML_ANOMALY_ALERTS ORDER BY ABS(z_score) DESC")
+        if a["account_id"] in allowed_acc_ids
+    ]
     anomalies_by_acc: dict[str, list[dict[str, Any]]] = {}
     for a in anomalies:
         anomalies_by_acc.setdefault(a["account_id"], []).append(a)
@@ -318,6 +361,7 @@ def get_risk_radar(limit: int = 30, user: AuthUser = Depends(_current_user_dep))
         },
         "accounts": enriched,
         "viewer_role": user.role,
+        "portfolio_scope": user.allowed_regions,
     }
 
 
@@ -333,7 +377,15 @@ async def query_agent(req: AgentQueryRequest, user: AuthUser = Depends(_current_
 
 
 @app.post("/api/ml/what-if")
-def run_what_if(req: WhatIfRequest, _: AuthUser = Depends(_current_user_dep)) -> dict[str, Any]:
+def run_what_if(req: WhatIfRequest, user: AuthUser = Depends(_current_user_dep)) -> dict[str, Any]:
+    regions = user.region_list()
+    if regions is not None:
+        acc_rows = db.query("SELECT region FROM GOLD_ACCOUNT_FEATURES WHERE account_id = ?", (req.account_id,))
+        if not acc_rows or acc_rows[0]["region"] not in regions:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Account {req.account_id} is outside your authorized portfolio scope ({user.allowed_regions}).",
+            )
     overrides: dict[str, float] = {}
     if req.failure_rate_last_30d is not None:
         overrides["failure_rate_last_30d"] = req.failure_rate_last_30d

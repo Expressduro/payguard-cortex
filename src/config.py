@@ -27,6 +27,9 @@ class Settings:
         os.getenv("ENABLE_DEMO_AUTH", "false").lower() == "true"
         and not (os.getenv("NODE_ENV", "").lower() == "production" or os.getenv("APP_ENV", "").lower() == "production")
     )
+    allow_public_signup: bool = (
+        os.getenv("ALLOW_PUBLIC_SIGNUP", "false" if (os.getenv("NODE_ENV", "").lower() == "production" or os.getenv("APP_ENV", "").lower() == "production") else "true").lower() == "true"
+    )
     models_dir: Path = PROJECT_ROOT / "data" / "models"
 
     # Primary OpenAI-compatible LLM (e.g. Groq)

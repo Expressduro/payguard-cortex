@@ -8,7 +8,7 @@
 [![Snowflake Cortex](https://img.shields.io/badge/Snowflake-Cortex%20AI-29B5E8?logo=snowflake&logoColor=white)](https://www.snowflake.com)
 [![Neon Postgres](https://img.shields.io/badge/Neon-PostgreSQL-00E599?logo=postgresql&logoColor=black)](https://neon.tech)
 [![OWASP Agentic Security](https://img.shields.io/badge/OWASP-LLM01--07%20%7C%20ASI01--10-ef4444)](https://owasp.org)
-[![Tests](https://img.shields.io/badge/Pytest-17%2F17%20Passing-22c55e)](#testing--verification)
+[![Tests](https://img.shields.io/badge/Pytest-23%2F23%20Passing-22c55e)](#testing--verification)
 
 ---
 

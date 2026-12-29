@@ -20,12 +20,15 @@ import base64
 import hashlib
 import json
 import re
+import threading
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 from src.data.database import DatabaseClient, db
+
+_AUDIT_CHAIN_LOCK = threading.Lock()
 
 # --- 1. PCI-DSS / PII Redaction Patterns (OWASP LLM02) ---
 PII_PATTERNS: list[tuple[re.Pattern[str], str]] = [
@@ -279,12 +282,16 @@ def log_audit_trace(
                 trace_id,
                 created_at,
                 actor_email,
+                actor_role,
                 sanitized_query[:500],
                 intent,
                 agents_str,
+                sql_str,
+                str(citations_count),
                 f"{faith:.4f}",
                 str(pii_redacted_count),
                 threat_category,
+                llm_provider,
                 status,
             ]
         )
@@ -327,10 +334,11 @@ def log_audit_trace(
         )
         return record_hash
 
-    if conn is not None:
-        return _run_in_conn(conn)
-    with target_db.connect() as active_conn:
-        return _run_in_conn(active_conn)
+    with _AUDIT_CHAIN_LOCK:
+        if conn is not None:
+            return _run_in_conn(conn)
+        with target_db.connect() as active_conn:
+            return _run_in_conn(active_conn)
 
 
 def verify_audit_chain(database: DatabaseClient | None = None) -> dict[str, Any]:
@@ -350,12 +358,16 @@ def verify_audit_chain(database: DatabaseClient | None = None) -> dict[str, Any]
                 str(r["trace_id"]),
                 str(r["created_at"]),
                 str(r.get("actor_email") or ""),
+                str(r.get("actor_role") or ""),
                 str(r.get("sanitized_query") or ""),
                 str(r.get("intent") or ""),
                 str(r.get("agents_invoked") or ""),
+                str(r.get("sql_queries_json") or "[]"),
+                str(int(r.get("citations_count") or 0)),
                 f"{float(r.get('faithfulness_score') or 0.0):.4f}",
                 str(int(r.get("pii_redacted_count") or 0)),
                 str(r.get("threat_category") or ""),
+                str(r.get("llm_provider") or ""),
                 str(r.get("status") or ""),
             ]
         )

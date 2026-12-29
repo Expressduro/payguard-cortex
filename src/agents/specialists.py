@@ -321,23 +321,37 @@ class ActionReportingAgent:
 
         sla_clause = next(
             (c["content"] for c in citations if c.get("account_id") == acc_id and c.get("doc_type") == "SLA_ADDENDUM"),
-            "Standard 99.95% settlement availability SLA.",
+            "",
         )
 
-        concession = (
-            f"Proactive 10% one-month SLA service credit + dedicated {top.get('primary_rail', 'payment')} "
-            f"rail remediation war-room + 12-month CPI cap freeze (requires VP Finance Checker approval)."
-            if fail_rate > 0.025
-            else "Executive Business Review (EBR) + multi-rail volume tier expansion proposal."
-        )
+        # Contract-grounded eligibility: extract contractual SLA breach threshold & credit % from retrieved SLA_ADDENDUM
+        credit_match = re.search(r"(\d+(?:\.\d+)?)%\s+monthly\s+platform\s+fee\s+credit", sla_clause, re.I)
+        breach_match = re.search(r"exceeds\s+(\d+(?:\.\d+)?)%", sla_clause, re.I)
+        contract_credit_pct = float(credit_match.group(1)) if credit_match else None
+        contract_breach_rate = (float(breach_match.group(1)) / 100.0) if breach_match else 0.025
+
+        if sla_clause and contract_credit_pct is not None and fail_rate > contract_breach_rate:
+            concession = (
+                f"Contract-eligible {contract_credit_pct:.0f}% monthly SLA service credit (per SLA Section 4.3, "
+                f"failure rate {fail_rate*100:.2f}% > {contract_breach_rate*100:.1f}% threshold) + dedicated "
+                f"{top.get('primary_rail', 'payment')} rail remediation war-room (requires VP Finance Checker approval)."
+            )
+        elif fail_rate > 0.025:
+            concession = (
+                f"Dedicated {top.get('primary_rail', 'payment')} rail remediation war-room + SLA contract verification "
+                f"before commercial fee credit (no verified SLA addendum retrieved; requires VP Finance Checker approval)."
+            )
+        else:
+            concession = "Executive Business Review (EBR) + multi-rail volume tier expansion proposal."
+
         intent_hash = compute_intent_hash(acc_id, concession, arr_at_risk, actor_email)
+        # Security invariant: NEVER embed internal intent_hash inside `brief` text sent to external LLMs
         brief = (
             f"RETENTION & PARTNER BRIEF — {acc_name} ({acc_id})\n"
             f"• Expected ARR at Risk: ${arr_at_risk:,.0f} (Renewal in {days_ren}d; Notice window: {notice_days}d)\n"
             f"• Payment Health: 30d failure rate {fail_rate*100:.2f}%, volume velocity {float(top.get('vol_velocity_pct') or 0)*100:+.1f}%\n"
-            f"• Contract Exposure: {sla_clause[:220]}...\n"
-            f"• Proposed Commercial Action: {concession}\n"
-            f"• Cryptographic Intent Hash (Maker-Checker): {intent_hash}"
+            f"• Contract Exposure: {(sla_clause[:220] + '...') if sla_clause else 'No SLA addendum retrieved — manual legal verification required.'}\n"
+            f"• Proposed Commercial Action: {concession}"
         )
 
         action_id = f"HITL-DRYRUN-{uuid.uuid4().hex[:6].upper()}" if dry_run else f"HITL-{uuid.uuid4().hex[:8].upper()}"

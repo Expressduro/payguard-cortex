@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS AUTH_USERS (
     email TEXT UNIQUE NOT NULL,
     full_name TEXT NOT NULL,
     role TEXT NOT NULL,
+    allowed_regions TEXT NOT NULL DEFAULT 'NONE',
     password_hash TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -373,9 +374,14 @@ NON_DESTRUCTIVE_SCHEMA_DDL = (
 
 
 def ensure_schema_non_destructive(database: DatabaseClient | None = None) -> None:
-    """Safely create any missing tables without EVER dropping existing business or audit data."""
+    """Safely create any missing tables/columns without EVER dropping existing business or audit data."""
     target_db = database or db
     target_db.execute_script(NON_DESTRUCTIVE_SCHEMA_DDL)
+    # Non-destructive column migration for existing databases
+    try:
+        target_db.execute_write("ALTER TABLE AUTH_USERS ADD COLUMN allowed_regions TEXT NOT NULL DEFAULT 'NONE'")
+    except Exception:
+        pass
 
 
 def _build_accounts(rng: random.Random) -> list[dict[str, Any]]:
@@ -670,7 +676,7 @@ def _materialize_dynamic_tables(target_db: DatabaseClient) -> None:
             txn_count,
             ROUND(CAST(gross_volume_usd AS NUMERIC), 2),
             failed_count,
-            ROUND(CAST(failed_count AS NUMERIC) / NULLIF(txn_count, 0), 5),
+            ROUND(CAST((failed_count * 1.0) / NULLIF(txn_count, 0) AS NUMERIC), 5),
             ROUND(CAST(avg_settlement_hrs AS NUMERIC), 2)
         FROM dedup;
 

@@ -189,7 +189,6 @@ class ChurnModelPipeline:
             for col, imp in zip(FEATURE_COLUMNS, churn_clf.feature_importances_)
         }
 
-        # Persist model artifact
         bundle = {
             "model_version": model_version,
             "churn_clf": churn_clf,
@@ -198,9 +197,6 @@ class ChurnModelPipeline:
             "metrics": metrics,
             "feature_columns": FEATURE_COLUMNS,
         }
-        with open(self.model_path, "wb") as f:
-            pickle.dump(bundle, f)
-        self._cached_bundle = bundle
 
         # Register in ML_MODEL_REGISTRY
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -233,6 +229,25 @@ class ChurnModelPipeline:
             ),
         )
 
+        # P0 Governance Enforcement: NEVER publish or overwrite production predictions if model fails gate
+        if not gate_passed:
+            blocked_path = self.models_dir / f"staging_blocked_{model_version}.pkl"
+            with open(blocked_path, "wb") as f:
+                pickle.dump(bundle, f)
+            return {
+                "model_version": model_version,
+                "status": status,
+                "published": False,
+                "metrics": metrics,
+                "importances": importances,
+                "accounts_scored": 0,
+            }
+
+        # Persist approved production model artifact
+        with open(self.model_path, "wb") as f:
+            pickle.dump(bundle, f)
+        self._cached_bundle = bundle
+
         # Score all accounts using the exact same production model function used by simulate_what_if()
         # so Dashboard predictions and What-If baseline predictions have 0.0000 drift across all 150 accounts.
         live_probs = self._score_churn_proba(churn_clf, rows)
@@ -263,6 +278,7 @@ class ChurnModelPipeline:
         return {
             "model_version": model_version,
             "status": status,
+            "published": True,
             "metrics": metrics,
             "importances": importances,
             "accounts_scored": len(pred_rows),

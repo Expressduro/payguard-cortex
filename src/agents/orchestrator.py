@@ -292,7 +292,7 @@ class BrainOrchestrator:
         reasoning = f"Decomposed '{intent}' query across Snowflake-native specialist agents."
         provider_used: str | None = None
 
-        # Optional LLM Planner enrichment (merges LLM suggestions safely with deterministic coverage)
+        # Optional LLM Planner enrichment (STRICT: LLM can NEVER trigger need_action without explicit user intent)
         if allow_llm:
             llm_res = await self.llm.complete(
                 system_prompt=PLANNER_SYSTEM_PROMPT,
@@ -308,7 +308,8 @@ class BrainOrchestrator:
                     need_analyst = need_analyst or bool(parsed.get("need_analyst"))
                     need_search = need_search or bool(parsed.get("need_search"))
                     need_risk_ml = need_risk_ml or bool(parsed.get("need_risk_ml"))
-                    need_action = need_action or bool(parsed.get("need_action_brief"))
+                    # P0 Guardrail: need_action requires explicit deterministic user intent (`is_action`)
+                    need_action = is_action
 
         steps: list[PlanStep] = []
         if need_analyst:

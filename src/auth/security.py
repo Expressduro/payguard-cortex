@@ -38,9 +38,9 @@ _DUMMY_HASH = _hasher.hash("payguard-timing-padding-secret-key")
 VALID_ROLES = {"vp_finance", "ai_engineer", "risk_analyst"}
 
 DEMO_USERS = [
-    ("USR-VPFIN01", "vp.finance@bottomline.demo", "Elena Vance (VP Finance — Checker)", "vp_finance", "PayGuard#VP2026!"),
-    ("USR-AIENG01", "ai.engineer@bottomline.demo", "Arjun Mehta (Forward-Deployed AI Eng)", "ai_engineer", "PayGuard#Eng2026!"),
-    ("USR-RISKA01", "risk.analyst@bottomline.demo", "Clara Sterling (Treasury Risk Analyst)", "risk_analyst", "PayGuard#Risk2026!"),
+    ("USR-VPFIN01", "vp.finance@bottomline.demo", "Elena Vance (VP Finance — Checker)", "vp_finance", "ALL", "PayGuard#VP2026!"),
+    ("USR-AIENG01", "ai.engineer@bottomline.demo", "Arjun Mehta (Forward-Deployed AI Eng)", "ai_engineer", "ALL", "PayGuard#Eng2026!"),
+    ("USR-RISKA01", "risk.analyst@bottomline.demo", "Clara Sterling (Treasury Risk Analyst — US-East)", "risk_analyst", "US-East", "PayGuard#Risk2026!"),
 ]
 
 
@@ -50,6 +50,16 @@ class AuthUser:
     email: str
     full_name: str
     role: str
+    allowed_regions: str = "NONE"
+
+    def region_list(self) -> list[str] | None:
+        """Return None for full portfolio ('ALL'), [] for unenrolled ('NONE'), or explicit region list."""
+        val = (self.allowed_regions or "NONE").strip()
+        if val.upper() == "ALL":
+            return None
+        if val.upper() == "NONE" or not val:
+            return []
+        return [r.strip() for r in val.split(",") if r.strip()]
 
 
 def hash_password(password: str) -> str:
@@ -75,14 +85,19 @@ def seed_demo_users(database: DatabaseClient | None = None) -> int:
     target_db = database or db
     now_iso = datetime.now(timezone.utc).isoformat()
     created = 0
-    for uid, email, name, role, pwd in DEMO_USERS:
+    for uid, email, name, role, regions, pwd in DEMO_USERS:
         existing = target_db.query("SELECT user_id FROM AUTH_USERS WHERE email = ?", (email,))
         if not existing:
             target_db.execute_write(
-                "INSERT INTO AUTH_USERS (user_id, email, full_name, role, password_hash, created_at) VALUES (?,?,?,?,?,?)",
-                (uid, email, name, role, hash_password(pwd), now_iso),
+                "INSERT INTO AUTH_USERS (user_id, email, full_name, role, allowed_regions, password_hash, created_at) VALUES (?,?,?,?,?,?,?)",
+                (uid, email, name, role, regions, hash_password(pwd), now_iso),
             )
             created += 1
+        else:
+            target_db.execute_write(
+                "UPDATE AUTH_USERS SET allowed_regions = ? WHERE email = ? AND (allowed_regions IS NULL OR allowed_regions = 'NONE')",
+                (regions, email),
+            )
     return created
 
 
@@ -93,14 +108,16 @@ def signup_user(
     role: str = "risk_analyst",
     database: DatabaseClient | None = None,
     allow_privileged_role: bool = False,
+    allowed_regions: str = "NONE",
 ) -> AuthUser:
-    """Create a user account. Public signup ALWAYS enforces least-privilege (`risk_analyst`)."""
+    """Create a user account. Public signup ALWAYS enforces least-privilege (`risk_analyst`, portfolio=`NONE`)."""
     target_db = database or db
     clean_email = email.strip().lower()
     if len(password) < 10 or len(password) > 128:
         raise HTTPException(status_code=400, detail="Password must be between 10 and 128 characters.")
     if allow_privileged_role:
         safe_role = role if role in VALID_ROLES else "risk_analyst"
+        safe_regions = allowed_regions
     else:
         if role not in ("", "risk_analyst"):
             raise HTTPException(
@@ -108,6 +125,7 @@ def signup_user(
                 detail="Public signup cannot assign privileged roles. Accounts are provisioned as 'risk_analyst'.",
             )
         safe_role = "risk_analyst"
+        safe_regions = "NONE"  # Zero customer portfolio access until org admin enrolls user
     existing = target_db.query("SELECT user_id FROM AUTH_USERS WHERE email = ?", (clean_email,))
     if existing:
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
@@ -115,10 +133,16 @@ def signup_user(
     uid = f"USR-{uuid.uuid4().hex[:8].upper()}"
     now_iso = datetime.now(timezone.utc).isoformat()
     target_db.execute_write(
-        "INSERT INTO AUTH_USERS (user_id, email, full_name, role, password_hash, created_at) VALUES (?,?,?,?,?,?)",
-        (uid, clean_email, full_name.strip()[:80], safe_role, hash_password(password), now_iso),
+        "INSERT INTO AUTH_USERS (user_id, email, full_name, role, allowed_regions, password_hash, created_at) VALUES (?,?,?,?,?,?,?)",
+        (uid, clean_email, full_name.strip()[:80], safe_role, safe_regions, hash_password(password), now_iso),
     )
-    return AuthUser(user_id=uid, email=clean_email, full_name=full_name.strip()[:80], role=safe_role)
+    return AuthUser(
+        user_id=uid,
+        email=clean_email,
+        full_name=full_name.strip()[:80],
+        role=safe_role,
+        allowed_regions=safe_regions,
+    )
 
 
 def authenticate_user(
@@ -129,7 +153,7 @@ def authenticate_user(
     target_db = database or db
     clean_email = email.strip().lower()
     rows = target_db.query(
-        "SELECT user_id, email, full_name, role, password_hash FROM AUTH_USERS WHERE email = ?",
+        "SELECT user_id, email, full_name, role, allowed_regions, password_hash FROM AUTH_USERS WHERE email = ?",
         (clean_email,),
     )
     user = rows[0] if rows else None
@@ -140,6 +164,7 @@ def authenticate_user(
         email=user["email"],
         full_name=user["full_name"],
         role=user["role"],
+        allowed_regions=str(user.get("allowed_regions") or "NONE"),
     )
 
 
@@ -171,7 +196,7 @@ def resolve_user_from_token(raw_token: str, database: DatabaseClient | None = No
     target_db = database or db
     rows = target_db.query(
         """
-        SELECT u.user_id, u.email, u.full_name, u.role, s.expires_at
+        SELECT u.user_id, u.email, u.full_name, u.role, u.allowed_regions, s.expires_at
         FROM AUTH_SESSIONS s
         JOIN AUTH_USERS u ON u.user_id = s.user_id
         WHERE s.token_digest = ?
@@ -188,6 +213,7 @@ def resolve_user_from_token(raw_token: str, database: DatabaseClient | None = No
         email=row["email"],
         full_name=row["full_name"],
         role=row["role"],
+        allowed_regions=str(row.get("allowed_regions") or "NONE"),
     )
 
 

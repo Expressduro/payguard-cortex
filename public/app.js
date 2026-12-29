@@ -208,10 +208,18 @@ async function loadLandingStats() {
     if (!res.ok) return;
     const s = await res.json();
     const pill = document.getElementById("landing-backend-pill");
-    if (pill) pill.innerHTML = `<i class="pulse-dot"></i> ${s.backend === "neon" ? "Neon Cloud PG" : "Local Mirror"} · ${s.gate_status === "PASSED_FOR_PRODUCTION" ? "Gate Passed" : "Ready"}`;
+    if (pill) {
+      const gateLabel =
+        s.gate_status === "PASSED_FOR_PRODUCTION"
+          ? "Gate Passed"
+          : s.gate_status === "NOT_EVALUATED"
+          ? "Not Evaluated"
+          : "Gate Blocked";
+      pill.innerHTML = `<i class="pulse-dot"></i> ${s.backend === "neon" ? "Neon Cloud PG" : "Local Mirror"} · ${gateLabel}`;
+    }
     document.getElementById("stat-arr").textContent = fmtMoney(s.total_arr_usd);
-    document.getElementById("stat-auc").textContent = Number(s.ml_roc_auc).toFixed(3);
-    document.getElementById("stat-adv").textContent = fmtPct(s.adversarial_pass_rate);
+    document.getElementById("stat-auc").textContent = s.ml_roc_auc !== null ? Number(s.ml_roc_auc).toFixed(3) : "—";
+    document.getElementById("stat-adv").textContent = s.adversarial_pass_rate !== null ? fmtPct(s.adversarial_pass_rate) : "—";
     document.getElementById("stat-chain").textContent = s.audit_chain_valid ? `Verified (${s.audit_records})` : "Tamper Alert";
   } catch (_) {}
 }
