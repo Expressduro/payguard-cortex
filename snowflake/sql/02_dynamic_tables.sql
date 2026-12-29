@@ -86,7 +86,9 @@ SELECT
     COALESCE(t.open_p1_tickets, 0) AS open_p1_tickets,
     COALESCE(t.total_tickets_90d, 0) AS total_tickets_90d,
     ROUND(COALESCE(t.avg_ticket_sentiment, 0.2), 3) AS avg_ticket_sentiment,
-    COALESCE(t.has_fee_dispute, 0) AS has_fee_dispute
+    COALESCE(t.has_fee_dispute, 0) AS has_fee_dispute,
+    a.historical_churn_label,
+    a.expansion_propensity_label
 FROM RAW.RAW_ACCOUNTS a
 LEFT JOIN pay_agg p ON p.account_id = a.account_id
 LEFT JOIN tkt_agg t ON t.account_id = a.account_id;

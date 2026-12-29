@@ -283,6 +283,8 @@ class ActionReportingAgent:
     def __init__(self, database: DatabaseClient | None = None) -> None:
         self.db = database or db
 
+    MAKER_ROLES = {"ai_engineer", "vp_finance"}
+
     def run(
         self,
         query: str,
@@ -290,9 +292,17 @@ class ActionReportingAgent:
         citations: list[dict[str, Any]],
         ml_payload: dict[str, Any],
         actor_email: str = "ai.engineer@bottomline.demo",
+        actor_role: str = "ai_engineer",
         dry_run: bool = False,
     ) -> SpecialistResult:
         t0 = time.perf_counter()
+        if actor_role not in self.MAKER_ROLES:
+            return SpecialistResult(
+                agent="ActionReportingAgent",
+                status="skipped",
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                summary=f"Maker RBAC denied: role '{actor_role}' is read-only and cannot create HITL concession drafts.",
+            )
         if not analyst_rows:
             return SpecialistResult(
                 agent="ActionReportingAgent",

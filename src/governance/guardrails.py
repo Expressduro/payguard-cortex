@@ -248,71 +248,89 @@ def log_audit_trace(
     actor_role: str = "system",
     threat_category: str = "CLEAN",
     database: DatabaseClient | None = None,
+    conn: Any | None = None,
 ) -> str:
-    """Append a tamper-evident hash-chained record to GOVERNANCE_AUDIT_LOG (SOX / PCI Req 10)."""
+    """Append a tamper-evident hash-chained record to GOVERNANCE_AUDIT_LOG (SOX / PCI Req 10).
+
+    When `conn` is provided, executes inside the caller's open transaction so state updates
+    (e.g., HITL approvals) and SOX audit entries commit or roll back atomically.
+    """
     target_db = database or db
-    last = target_db.query(
-        "SELECT seq_no, record_hash FROM GOVERNANCE_AUDIT_LOG ORDER BY seq_no DESC LIMIT 1"
-    )
-    seq_no = (int(last[0]["seq_no"]) + 1) if last and last[0].get("seq_no") is not None else 1
-    prev_hash = str(last[0]["record_hash"]) if last and last[0].get("record_hash") else "GENESIS_PAYGUARD_SOX_CHAIN"
+    is_pg = target_db.backend == "neon"
 
-    created_at = datetime.now(timezone.utc).isoformat()
-    agents_str = ",".join(agents_invoked)
-    sql_str = json.dumps(sql_queries)
-    faith = round(faithfulness_score, 4)
+    def _run_in_conn(active_conn: Any) -> str:
+        cur = active_conn.execute(
+            "SELECT seq_no, record_hash FROM GOVERNANCE_AUDIT_LOG ORDER BY seq_no DESC LIMIT 1"
+        )
+        last_row = cur.fetchone()
+        last = dict(last_row) if last_row is not None else None
+        seq_no = (int(last["seq_no"]) + 1) if last and last.get("seq_no") is not None else 1
+        prev_hash = str(last["record_hash"]) if last and last.get("record_hash") else "GENESIS_PAYGUARD_SOX_CHAIN"
 
-    chain_payload = "|".join(
-        [
-            prev_hash,
-            str(seq_no),
-            trace_id,
-            created_at,
-            actor_email,
-            sanitized_query[:500],
-            intent,
-            agents_str,
-            f"{faith:.4f}",
-            str(pii_redacted_count),
-            threat_category,
-            status,
-        ]
-    )
-    record_hash = hashlib.sha256(chain_payload.encode("utf-8")).hexdigest()
+        created_at = datetime.now(timezone.utc).isoformat()
+        agents_str = ",".join(agents_invoked)
+        sql_str = json.dumps(sql_queries)
+        faith = round(faithfulness_score, 4)
 
-    # Security invariant: NEVER persist raw unsanitized PII/secrets in GOVERNANCE_AUDIT_LOG
-    safe_query = sanitized_query[:500]
-    target_db.execute_write(
+        chain_payload = "|".join(
+            [
+                prev_hash,
+                str(seq_no),
+                trace_id,
+                created_at,
+                actor_email,
+                sanitized_query[:500],
+                intent,
+                agents_str,
+                f"{faith:.4f}",
+                str(pii_redacted_count),
+                threat_category,
+                status,
+            ]
+        )
+        record_hash = hashlib.sha256(chain_payload.encode("utf-8")).hexdigest()
+
+        # Security invariant: NEVER persist raw unsanitized PII/secrets in GOVERNANCE_AUDIT_LOG
+        safe_query = sanitized_query[:500]
+        insert_sql = """
+            INSERT INTO GOVERNANCE_AUDIT_LOG
+            (trace_id, seq_no, created_at, actor_email, actor_role, user_query, sanitized_query,
+             intent, agents_invoked, sql_queries_json, citations_count, faithfulness_score,
+             pii_redacted_count, threat_category, latency_ms, llm_provider, status, prev_hash, record_hash)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """
-        INSERT INTO GOVERNANCE_AUDIT_LOG
-        (trace_id, seq_no, created_at, actor_email, actor_role, user_query, sanitized_query,
-         intent, agents_invoked, sql_queries_json, citations_count, faithfulness_score,
-         pii_redacted_count, threat_category, latency_ms, llm_provider, status, prev_hash, record_hash)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """,
-        (
-            trace_id,
-            seq_no,
-            created_at,
-            actor_email,
-            actor_role,
-            safe_query,
-            safe_query,
-            intent,
-            agents_str,
-            sql_str,
-            citations_count,
-            faith,
-            pii_redacted_count,
-            threat_category,
-            latency_ms,
-            llm_provider,
-            status,
-            prev_hash,
-            record_hash,
-        ),
-    )
-    return record_hash
+        if is_pg:
+            insert_sql = insert_sql.replace("?", "%s")
+        active_conn.execute(
+            insert_sql,
+            (
+                trace_id,
+                seq_no,
+                created_at,
+                actor_email,
+                actor_role,
+                safe_query,
+                safe_query,
+                intent,
+                agents_str,
+                sql_str,
+                citations_count,
+                faith,
+                pii_redacted_count,
+                threat_category,
+                latency_ms,
+                llm_provider,
+                status,
+                prev_hash,
+                record_hash,
+            ),
+        )
+        return record_hash
+
+    if conn is not None:
+        return _run_in_conn(conn)
+    with target_db.connect() as active_conn:
+        return _run_in_conn(active_conn)
 
 
 def verify_audit_chain(database: DatabaseClient | None = None) -> dict[str, Any]:

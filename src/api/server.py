@@ -423,40 +423,44 @@ def hitl_decision(
         )
 
     now_iso = datetime.now(timezone.utc).isoformat()
-    # Atomic conditional UPDATE prevents simultaneous duplicate Checker approvals (TOCTOU race protection)
-    updated = db.execute_write(
-        """
+    # Single atomic transaction: conditional HITL state transition + SOX hash-chained audit insert
+    update_sql = """
         UPDATE GOVERNANCE_HITL_QUEUE
         SET status = ?, reviewed_by = ?, reviewer_notes = ?, reviewed_at = ?
         WHERE action_id = ? AND status = 'PENDING_REVIEW'
-        """,
-        (req.decision, user.email, req.reviewer_notes, now_iso, action_id),
-    )
-    if updated == 0:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Action {action_id} was concurrently finalized by another Checker.",
-        )
+    """
+    if db.backend == "neon":
+        update_sql = update_sql.replace("?", "%s")
 
-    # Record Checker decision into the tamper-evident SOX audit chain
-    decision_hash = log_audit_trace(
-        trace_id=f"HITLDEC-{uuid.uuid4().hex[:8].upper()}",
-        user_query=f"HITL {req.decision} for {action_id} ({row['account_id']})",
-        sanitized_query=f"HITL {req.decision} for {action_id} ({row['account_id']})",
-        intent="hitl_checker_decision",
-        agents_invoked=["MakerCheckerGate"],
-        sql_queries=[],
-        citations_count=0,
-        faithfulness_score=1.0,
-        pii_redacted_count=0,
-        latency_ms=1,
-        llm_provider="deterministic-policy",
-        status=req.decision,
-        actor_email=user.email,
-        actor_role=user.role,
-        threat_category="CLEAN",
-        database=db,
-    )
+    with db.connect() as conn:
+        cur = conn.execute(
+            update_sql,
+            (req.decision, user.email, req.reviewer_notes, now_iso, action_id),
+        )
+        if (cur.rowcount or 0) == 0:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Action {action_id} was concurrently finalized by another Checker.",
+            )
+        decision_hash = log_audit_trace(
+            trace_id=f"HITLDEC-{uuid.uuid4().hex[:8].upper()}",
+            user_query=f"HITL {req.decision} for {action_id} ({row['account_id']})",
+            sanitized_query=f"HITL {req.decision} for {action_id} ({row['account_id']})",
+            intent="hitl_checker_decision",
+            agents_invoked=["MakerCheckerGate"],
+            sql_queries=[],
+            citations_count=0,
+            faithfulness_score=1.0,
+            pii_redacted_count=0,
+            latency_ms=1,
+            llm_provider="deterministic-policy",
+            status=req.decision,
+            actor_email=user.email,
+            actor_role=user.role,
+            threat_category="CLEAN",
+            database=db,
+            conn=conn,
+        )
     return {
         "action_id": action_id,
         "status": req.decision,

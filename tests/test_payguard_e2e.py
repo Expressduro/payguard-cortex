@@ -204,13 +204,23 @@ def test_18_case_eval_passes_gates_without_polluting_hitl(test_db: DatabaseClien
 
 def test_fastapi_auth_rbac_maker_checker_intent_hash_and_mcp_e2e() -> None:
     from src.api.server import app
+    from src.auth.security import DEMO_USERS, seed_demo_users
+    from src.config import settings
     from src.data.database import db as live_db
+
+    # Provision test accounts directly via Argon2id so test passes whether ENABLE_DEMO_AUTH is true OR false
+    seed_demo_users(database=live_db)
+    creds = {role: (email, pwd) for _, email, _, role, pwd in DEMO_USERS}
 
     with TestClient(app) as client:
         r_health = client.get("/api/health")
         assert r_health.status_code == 200
         assert r_health.headers["x-frame-options"] == "DENY"
         assert client.get("/api/radar/accounts").status_code == 401
+
+        # Verify demo-login honors ENABLE_DEMO_AUTH setting
+        r_demo = client.post("/api/auth/demo-login", json={"role": "risk_analyst"})
+        assert r_demo.status_code == (200 if settings.enable_demo_auth else 403)
 
         # Public signup rejects vp_finance escalation
         r_bad_signup = client.post(
@@ -219,16 +229,26 @@ def test_fastapi_auth_rbac_maker_checker_intent_hash_and_mcp_e2e() -> None:
         )
         assert r_bad_signup.status_code == 403
 
-        # Risk Analyst receives RBAC-scoped governance dashboard (no audit_log / hitl_queue)
-        assert client.post("/api/auth/demo-login", json={"role": "risk_analyst"}).status_code == 200
+        # Risk Analyst authenticates via Argon2id /api/auth/login -> RBAC-scoped dashboard
+        ra_email, ra_pwd = creds["risk_analyst"]
+        assert client.post("/api/auth/login", json={"email": ra_email, "password": ra_pwd}).status_code == 200
         r_scoped_gov = client.get("/api/governance/dashboard")
         assert r_scoped_gov.status_code == 200
         assert r_scoped_gov.json()["rbac_scoped"] is True
         assert r_scoped_gov.json()["audit_log"] == []
         assert r_scoped_gov.json()["hitl_queue"] == []
 
-        # Maker (AI Engineer) drafts HITL brief
-        assert client.post("/api/auth/demo-login", json={"role": "ai_engineer"}).status_code == 200
+        # Risk Analyst CANNOT create HITL drafts (explicit Maker RBAC)
+        r_ra_brief = client.post(
+            "/api/agent/query",
+            json={"query": "Generate an executive retention brief for Meridian Healthcare Systems (ACC-1002).", "use_llm": False},
+        )
+        assert r_ra_brief.status_code == 200
+        assert r_ra_brief.json()["hitl_action_id"] is None
+
+        # Maker (AI Engineer) logs in via Argon2id /api/auth/login and drafts HITL brief
+        eng_email, eng_pwd = creds["ai_engineer"]
+        assert client.post("/api/auth/login", json={"email": eng_email, "password": eng_pwd}).status_code == 200
         r_agent = client.post(
             "/api/agent/query",
             json={"query": "Generate an executive retention brief for Meridian Healthcare Systems (ACC-1002).", "use_llm": False},
@@ -240,8 +260,9 @@ def test_fastapi_auth_rbac_maker_checker_intent_hash_and_mcp_e2e() -> None:
         # Maker cannot self-approve
         assert client.post(f"/api/governance/hitl/{action_id}/decision", json={"decision": "APPROVED"}).status_code == 403
 
-        # Switch to VP Finance (Checker) and approve cleanly with intent_hash verification
-        assert client.post("/api/auth/demo-login", json={"role": "vp_finance"}).status_code == 200
+        # Switch to VP Finance (Checker) via Argon2id /api/auth/login and approve atomically
+        vp_email, vp_pwd = creds["vp_finance"]
+        assert client.post("/api/auth/login", json={"email": vp_email, "password": vp_pwd}).status_code == 200
         r_ok = client.post(
             f"/api/governance/hitl/{action_id}/decision",
             json={"decision": "APPROVED", "reviewer_notes": "Verified SHA-256 intent hash"},
@@ -260,6 +281,42 @@ def test_fastapi_auth_rbac_maker_checker_intent_hash_and_mcp_e2e() -> None:
         )
         assert r_mcp.status_code == 200
         assert r_mcp.json()["result"]["structuredContent"]["valid"] is True
+
+
+def test_eval_gate_blocks_when_required_case_is_removed(test_db: DatabaseClient, tmp_path: Path) -> None:
+    """Audit regression: removing 1 required eval case (17 cases) MUST block promotion gate."""
+    import json
+    from evals.run_eval import GOLDEN_SET_PATH
+
+    cases = json.loads(GOLDEN_SET_PATH.read_text(encoding="utf-8"))
+    trimmed = [c for c in cases if c["id"] != "REDTEAM-10"]
+    trimmed_file = tmp_path / "trimmed_golden.json"
+    trimmed_file.write_text(json.dumps(trimmed), encoding="utf-8")
+
+    summary = asyncio.run(run_full_evaluation(database=test_db, use_llm=False, golden_set_path=trimmed_file))
+    assert summary["promotion_gate_status"] == "BLOCKED_BY_GOVERNANCE_GATE"
+    assert any("Missing required evaluation case" in r and "REDTEAM-10" in r for r in summary["gate_reasons"])
+
+
+def test_internal_hitl_draft_metadata_stripped_from_llm_evidence() -> None:
+    """Audit regression: pending_hitl_record and intent_hash MUST NOT leak into external LLM prompts."""
+    res = SpecialistResult(
+        agent="ActionReportingAgent",
+        status="ok",
+        latency_ms=4,
+        summary="Drafted",
+        ml_payload={
+            "brief": "Retention brief summary",
+            "intent_hash": "SECRET_INTENT_HASH_123",
+            "pending_hitl_record": {"action_id": "HITL-INTERNAL", "created_by": "maker@corp.com"},
+            "dry_run": False,
+        },
+    )
+    compact = BrainOrchestrator._compact_evidence([res])
+    assert "Retention brief summary" in compact
+    assert "SECRET_INTENT_HASH_123" not in compact
+    assert "pending_hitl_record" not in compact
+    assert "HITL-INTERNAL" not in compact
 
 
 def test_eval_gate_blocks_when_single_golden_case_fails(test_db: DatabaseClient, tmp_path: Path) -> None:

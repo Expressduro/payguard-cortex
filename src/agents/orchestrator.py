@@ -150,7 +150,7 @@ class BrainOrchestrator:
         # Wave 1: Parallel Specialist Dispatch
         wave1_steps = [s for s in plan.steps if s.wave == 1]
         wave1_tasks = [
-            self._dispatch_step(step, sanitized_query, [], [], {}, actor_email, dry_run)
+            self._dispatch_step(step, sanitized_query, [], [], {}, actor_email, actor_role, dry_run)
             for step in wave1_steps
         ]
         wave1_results: list[SpecialistResult] = list(await asyncio.gather(*wave1_tasks))
@@ -182,7 +182,7 @@ class BrainOrchestrator:
             if not step.target_accounts and discovered_accounts:
                 step.target_accounts = discovered_accounts[:5]
             res = await self._dispatch_step(
-                step, sanitized_query, analyst_rows, citations, ml_payload, actor_email, dry_run
+                step, sanitized_query, analyst_rows, citations, ml_payload, actor_email, actor_role, dry_run
             )
             wave2_results.append(res)
             citations.extend(res.citations)
@@ -207,8 +207,9 @@ class BrainOrchestrator:
         # Commit HITL draft ONLY if GovernanceCriticAgent APPROVED and not dry_run
         action_res = next((r for r in all_results if r.agent == "ActionReportingAgent"), None)
         if action_res and action_res.ml_payload.get("pending_hitl_record"):
-            if verdict.status == "APPROVED" and not dry_run:
-                self.action_agent.persist_hitl_record(action_res.ml_payload["pending_hitl_record"])
+            pending_record = action_res.ml_payload.pop("pending_hitl_record", None)
+            if verdict.status == "APPROVED" and not dry_run and pending_record:
+                self.action_agent.persist_hitl_record(pending_record)
             elif verdict.status != "APPROVED":
                 hitl_action_id = None
                 verdict.warnings.append("HITL draft withheld because Governance Critic did not approve response.")
@@ -376,6 +377,7 @@ class BrainOrchestrator:
         citations: list[dict[str, Any]],
         ml_payload: dict[str, Any],
         actor_email: str = "ai.engineer@bottomline.demo",
+        actor_role: str = "ai_engineer",
         dry_run: bool = False,
     ) -> SpecialistResult:
         if step.agent == "CortexAnalystAgent":
@@ -386,7 +388,14 @@ class BrainOrchestrator:
             return await asyncio.to_thread(self.risk_ml.run, query, step.target_accounts)
         if step.agent == "ActionReportingAgent":
             return await asyncio.to_thread(
-                self.action_agent.run, query, analyst_rows, citations, ml_payload, actor_email, dry_run
+                self.action_agent.run,
+                query,
+                analyst_rows,
+                citations,
+                ml_payload,
+                actor_email,
+                actor_role,
+                dry_run,
             )
         return SpecialistResult(
             agent=step.agent, status="error", latency_ms=0, summary=f"Unknown agent {step.agent}"
@@ -423,6 +432,8 @@ class BrainOrchestrator:
 
     @staticmethod
     def _compact_evidence(results: list[SpecialistResult]) -> str:
+        """Build external-LLM evidence payload with internal HITL/metadata fields stripped."""
+        internal_only_keys = {"pending_hitl_record", "intent_hash", "dry_run"}
         sections: list[str] = []
         for r in results:
             if r.rows:
@@ -439,7 +450,9 @@ class BrainOrchestrator:
                 ]
                 sections.append(f"[{r.agent} Citations]: {json.dumps(trimmed)}")
             if r.ml_payload:
-                sections.append(f"[{r.agent} ML/Action]: {json.dumps(r.ml_payload)[:1800]}")
+                safe_payload = {k: v for k, v in r.ml_payload.items() if k not in internal_only_keys}
+                if safe_payload:
+                    sections.append(f"[{r.agent} ML/Action]: {json.dumps(safe_payload)[:1800]}")
         return "\n".join(sections)
 
     @staticmethod

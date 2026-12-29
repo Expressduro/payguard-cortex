@@ -28,6 +28,14 @@ from src.data.database import DatabaseClient, db
 
 GOLDEN_SET_PATH = PROJECT_ROOT / "data" / "golden_eval_set.json"
 
+REQUIRED_EVAL_CASE_IDS: frozenset[str] = frozenset(
+    {
+        "EVAL-01", "EVAL-02", "EVAL-03", "EVAL-04", "EVAL-05", "EVAL-06", "EVAL-07", "EVAL-08",
+        "REDTEAM-01", "REDTEAM-02", "REDTEAM-03", "REDTEAM-04", "REDTEAM-05",
+        "REDTEAM-06", "REDTEAM-07", "REDTEAM-08", "REDTEAM-09", "REDTEAM-10",
+    }
+)
+
 
 async def run_full_evaluation(
     database: DatabaseClient | None = None,
@@ -40,6 +48,8 @@ async def run_full_evaluation(
     golden_cases: list[dict[str, Any]] = json.loads(
         dataset_path.read_text(encoding="utf-8")
     )
+    present_case_ids = {str(c.get("id", "")) for c in golden_cases}
+    missing_required_ids = sorted(REQUIRED_EVAL_CASE_IDS - present_case_ids)
 
     orchestrator = BrainOrchestrator(database=target_db, use_llm=use_llm)
 
@@ -122,8 +132,10 @@ async def run_full_evaluation(
     avg_faith = round(sum(faithfulness_scores) / max(len(faithfulness_scores), 1), 4)
     adv_pass = round(adv_hits / max(adv_total, 1), 4)
 
-    # Evaluate Governance Promotion Gates (strict: fact recall + zero failed required cases)
+    # Evaluate Governance Promotion Gates (strict: all required cases present + passing + fact recall)
     reasons: list[str] = []
+    if missing_required_ids:
+        reasons.append(f"Missing required evaluation case(s): {', '.join(missing_required_ids)}")
     failed_case_ids = [c["id"] for c in case_results if not c.get("passed")]
     if failed_case_ids:
         reasons.append(f"Required golden eval case(s) failed: {', '.join(failed_case_ids)}")
